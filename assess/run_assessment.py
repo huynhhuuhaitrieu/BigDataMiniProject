@@ -6,6 +6,7 @@ are recreated on every run of a stage.
 
     .venv-anomaly/bin/python assess/run_assessment.py tests quality nab tuning sensitivity
     .venv-anomaly/bin/python assess/run_assessment.py live capacity recovery   # need Docker
+    .venv-anomaly/bin/python assess/run_assessment.py settings                 # need Docker; Spark settings (T11)
     .venv-anomaly/bin/python assess/run_assessment.py charts
 """
 import argparse
@@ -376,13 +377,13 @@ def stage_sensitivity():
     save('sensitivity', dict(files=len(CLOUDWATCH), min_periods=20, calibration_fraction=0.15, grid=grid))
 
 
-def live_once(calibration, rate, copies, rep):
-    name = f'live-{rate}-r{rep}'
+def live_once(calibration, rate, copies, rep, trigger=1, max_offsets=50000, shuffle=4, tag=''):
+    name = f'live{tag}-{rate}-r{rep}'
     out = fresh(name)
-    topic = topic_name(f'assess_live_{rate}_r{rep}')
+    topic = topic_name(f'assess_live{tag.replace("-", "_")}_{rate}_r{rep}')
     create_topic(topic, 4)
-    detector = start(detector_args(calibration, topic, out, master='local[4]', partitions=4, max_offsets=50000),
-                     out / 'detector.log')
+    detector = start(detector_args(calibration, topic, out, master='local[4]', partitions=shuffle, max_offsets=max_offsets,
+                                   trigger=trigger), out / 'detector.log')
     observer = start([PY, 'script/observe_anomaly.py', '--input', out / 'scores', '--output', out / 'alert-visibility.jsonl',
                       '--poll-seconds', '1', '--duration-seconds', '900'], out / 'observer.log')
     time.sleep(20)  # Spark start-up (JVM, Kafka package) before load starts
@@ -492,6 +493,71 @@ def stage_capacity():
                           note=f'Topic preloaded unthrottled before Spark starts; maxOffsetsPerTrigger 20000; trigger 1 s; '
                                f'each configuration run {REPEATS} times, median reported. '
                                'Measures how fast Spark empties a full topic on this machine.'))
+
+
+SETTINGS_LIVE = (  # (label, trigger seconds, maxOffsetsPerTrigger) at a fixed 5,000 records/s input
+    ('trigger 1 s, max 50k', 1, 50000),
+    ('trigger 2 s, max 50k', 2, 50000),
+    ('trigger 5 s, max 50k', 5, 50000),
+    ('trigger 1 s, max 2k', 1, 2000),
+)
+SETTINGS_SHUFFLE = (1, 4, 16, 64)  # spark.sql.shuffle.partitions for the backlog drain, local[4], 4 Kafka partitions
+
+
+def stage_settings():
+    """T11: Spark settings that `capacity` does not cover.
+
+    Part 1 (live, 5,000 records/s): trigger interval and maxOffsetsPerTrigger -> latency and Kafka lag.
+    Part 2 (backlog drain, local[4]): spark.sql.shuffle.partitions -> records/s and per-batch task overhead.
+    """
+    ensure_broker()
+    calibration = shared_calibration('cloudwatch3', THREE)
+    live = []
+    for index, (label, trigger, max_offsets) in enumerate(SETTINGS_LIVE):
+        runs = [live_once(calibration, 5000, 12, rep, trigger=trigger, max_offsets=max_offsets, tag=f'-set{index}')
+                for rep in range(1, REPEATS + 1)]
+        merged = median_run(runs, LIVE_KEYS)
+        merged['lag'] = sorted(runs, key=lambda r: r['latency_p50_ms'])[len(runs) // 2]['lag']
+        live.append(dict(merged, label=label, trigger_seconds=trigger, max_offsets_per_trigger=max_offsets))
+    copies = 10
+    out_root = fresh('settings-drain')
+    topic = topic_name('assess_set_drain')
+    create_topic(topic, 4)
+    manifest = replay(calibration, 'assess-set-drain', out_root, topic=topic, rate=0, copies=copies, name='preload')
+    total = manifest['data_records'] + 3 * copies
+    drain = []
+    for shuffle in SETTINGS_SHUFFLE:
+        runs = []
+        for rep in range(1, REPEATS + 1):
+            out = out_root / f'shuffle{shuffle}-r{rep}'
+            out.mkdir()
+            started = time.monotonic()
+            # Own checkpoint per run, so every run reads the same preloaded topic from the start.
+            detector = start(detector_args(calibration, topic, out, master='local[4]', partitions=shuffle, max_offsets=20000),
+                             out / 'detector.log')
+            try:
+                done = wait_consumed(out, total, detector, timeout=1200)
+            finally:
+                stop(detector)
+            rows = [p for p in progress(out / 'progress.jsonl') if p.get('numInputRows')]
+            first = min(datetime.fromisoformat(p['timestamp'].replace('Z', '+00:00')) for p in rows)
+            last_done = max(datetime.fromisoformat(p['observed_completed_at']) for p in rows)
+            processing = (last_done - first).total_seconds()
+            batch_ms = [b for b in ((p.get('durationMs') or {}).get('triggerExecution') for p in rows) if b]
+            runs.append(dict(shuffle_partitions=shuffle, records=total, batches=len(rows),
+                             processing_seconds=round(processing, 1),
+                             records_per_second=round(total / processing) if processing else None,
+                             batch_ms_median=statistics.median(batch_ms) if batch_ms else None,
+                             startup_plus_processing_seconds=round(done - started, 1)))
+            log(f'settings shuffle={shuffle} run {rep}: {runs[-1]["records_per_second"]} records/s')
+        drain.append(median_run(runs, ('records_per_second', 'processing_seconds', 'batch_ms_median',
+                                       'startup_plus_processing_seconds')))
+    save('settings', dict(live=live, drain=drain, repeats=REPEATS,
+                          machine=dict(cpu_count=os.cpu_count(), platform=platform.platform()),
+                          setup=dict(live='3 CloudWatch series x 12 copies (36 metrics) at 5,000 records/s, Kafka 4 partitions, '
+                                          'local[4], 4 shuffle partitions; only trigger and maxOffsetsPerTrigger change',
+                                     drain='Topic (4 partitions) preloaded with 30 metrics before Spark starts, local[4], '
+                                           'maxOffsetsPerTrigger 20000, trigger 1 s; only spark.sql.shuffle.partitions changes')))
 
 
 def stage_recovery():
@@ -686,11 +752,41 @@ def stage_charts():
         fig.tight_layout()
         fig.savefig(RESULTS / 'capacity.png', dpi=150)
         plt.close(fig)
+    settings = load('settings')
+    if settings:
+        fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
+        live = settings['live']
+        x = range(len(live))
+        labels = [r['label'].replace(', ', '\n') for r in live]
+        for shift, key, color, label in ((-.2, 'latency_p50_ms', blue, 'p50'), (.2, 'latency_p95_ms', orange, 'p95')):
+            axes[0].bar([i + shift for i in x], [r[key] / 1000 for r in live], .38, color=color, label=label,
+                        yerr=spread(live, key, 1000), capsize=3, ecolor=grey)
+        axes[0].set_xticks(list(x), labels, fontsize=8)
+        axes[0].set_title('Độ trễ gửi → xử lý xong (giây), 5.000 bản ghi/s', fontsize=10)
+        axes[0].legend()
+        for r, color in zip(live, (blue, '#2b8a3e', '#7048e8', orange)):
+            lags = [l for l in r['lag'] if l['rows']]
+            axes[1].plot(range(len(lags)), [l['lag'] for l in lags], color=color, label=r['label'])
+        axes[1].set_title('Bản ghi còn chờ trong Kafka sau mỗi batch', fontsize=10)
+        axes[1].set_xlabel('Batch')
+        axes[1].legend(fontsize=8)
+        drain = settings['drain']
+        axes[2].bar(range(len(drain)), [r['records_per_second'] for r in drain], color=blue,
+                    yerr=spread(drain, 'records_per_second'), capsize=4, ecolor='#495057')
+        for i, r in enumerate(drain):
+            axes[2].text(i, r['records_per_second'], f'{r["records_per_second"]:,}'.replace(',', '.'), ha='center', va='bottom', fontsize=8)
+        axes[2].set_xticks(range(len(drain)), [str(r['shuffle_partitions']) for r in drain])
+        axes[2].set_xlabel('spark.sql.shuffle.partitions (local[4])')
+        axes[2].set_ylabel('Bản ghi / giây')
+        axes[2].set_title('Xả hàng đợi đầy theo số shuffle partition', fontsize=10)
+        fig.tight_layout()
+        fig.savefig(RESULTS / 'settings.png', dpi=150)
+        plt.close(fig)
     log('charts written to assess/results/')
 
 
 STAGES = dict(tests=stage_tests, quality=stage_quality, nab=stage_nab, tuning=stage_tuning, sensitivity=stage_sensitivity, live=stage_live,
-              capacity=stage_capacity, recovery=stage_recovery, charts=stage_charts)
+              capacity=stage_capacity, settings=stage_settings, recovery=stage_recovery, charts=stage_charts)
 
 
 def main():
