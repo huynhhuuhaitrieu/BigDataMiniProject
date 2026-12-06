@@ -28,9 +28,9 @@ sys.path.insert(0, str(ROOT))
 from anomaly_detection.calibration import calibrate  # noqa: E402
 from anomaly_detection.config import DetectorConfig  # noqa: E402
 from anomaly_detection.engine import MetricEngine  # noqa: E402
-from anomaly_detection.evaluation import evaluate, percentile, read_scored  # noqa: E402
-from anomaly_detection.events import epoch_ms  # noqa: E402
+from anomaly_detection.evaluation import evaluate, percentile  # noqa: E402
 from anomaly_detection.replay import metric_events  # noqa: E402
+from anomaly_detection.runtime import java17_home, spark_env  # noqa: E402
 
 PY = sys.executable
 RESULTS = ROOT / 'assess' / 'results'
@@ -50,24 +50,10 @@ TEST = CLOUDWATCH[1::2]
 
 # ------------------------------------------------------------------ helpers
 
-def java17():
-    home = os.environ.get('JAVA_HOME', '')
-    if '17' in home:
-        return home
-    for prefix in ('/opt/homebrew/opt/openjdk@17', '/usr/local/opt/openjdk@17'):
-        candidate = Path(prefix) / 'libexec/openjdk.jdk/Contents/Home'
-        if candidate.is_dir():
-            return str(candidate)
-    found = sorted(Path('/usr/lib/jvm').glob('*17*')) if Path('/usr/lib/jvm').is_dir() else []
-    if found:
-        return str(found[0])
-    raise SystemExit('Java 17 not found; set JAVA_HOME')
-
-
 def env():
-    home = java17()
-    return dict(os.environ, JAVA_HOME=home, PATH=f'{home}/bin:' + os.environ['PATH'],
-                PYSPARK_PYTHON=PY, PYTHONUNBUFFERED='1')
+    if not java17_home():
+        raise SystemExit('Java 17 not found; set JAVA_HOME')
+    return spark_env(PY)
 
 
 def log(message):

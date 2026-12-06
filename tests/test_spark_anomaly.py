@@ -11,7 +11,6 @@ import unittest
 from anomaly_detection.config import DetectorConfig
 from anomaly_detection.engine import MetricEngine
 from anomaly_detection.evaluation import performance, read_scored
-from anomaly_detection.events import epoch_ms
 from test_anomaly_detection import BASELINES, event
 
 

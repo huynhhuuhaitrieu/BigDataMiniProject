@@ -2,3 +2,7 @@ output/nab/*.json
 output/nab/
 checkpoints/nab/*.json
 checkpoints/nab/
+
+# Python bytecode
+__pycache__/
+*.pyc
