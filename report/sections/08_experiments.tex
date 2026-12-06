@@ -1,0 +1,59 @@
+\section{Experimental setup}
+\label{sec:experiments}
+
+\subsection{Environment}
+All measured results come from \code{assess/run\_assessment.py}, run on 15 November 2026 on one MacBook with 8 cores
+and 16\,GB of RAM: Spark 3.5.1 in local mode, Kafka 7.4 in Docker, Java 17 and Python 3.11. Every number in this
+report is read from \code{assess/results/*.json}; the figures are drawn from the same files by
+\code{report/make\_figures.py}.
+
+\subsection{Experiment stages}
+\begin{table}[H]
+\centering
+\caption{Stages of \code{assess/run\_assessment.py}.}
+\label{tab:stages}
+\small
+\begin{tabularx}{\textwidth}{lYl}
+\toprule
+Stage & What it runs & Output \\
+\midrule
+\code{tests} & 9 unit and Spark tests & \code{tests.json} \\
+\code{quality} & Both detectors in Spark on 17 series; parity against the reference & \code{quality.json} \\
+\code{nab} & Official NAB scorer, revision \code{ea702d7}, standard profile & \code{nab.json} \\
+\code{tuning} & Grid search on 9 series, one frozen test on the other 8 & \code{tuning.json} \\
+\code{sensitivity} & Recall and false alerts across thresholds and $N$ & \code{sensitivity.json} \\
+\code{live} & Kafka replay at 1,000, 5,000 and 10,000 records/s, trigger 1\,s & \code{live.json} \\
+\code{capacity} & Drain 120,990 pre-loaded records at 1/2/4/8 cores and 1/4/8 partitions & \code{capacity.json} \\
+\code{recovery} & \code{kill -9} Spark after 8 batches, restart on the same checkpoint & \code{recovery.json} \\
+\code{settings} & Trigger 1/2/5\,s, rate cap 2,000/50,000, shuffle partitions 1/4/16/64 & \code{settings.json} (pending) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Protocol}
+\begin{itemize}
+  \item \textbf{Repetition.} Each speed experiment runs 3 times; tables report the median with the min--max range.
+  \item \textbf{Isolation.} Each run uses a fresh Kafka topic, checkpoint and output directory.
+  \item \textbf{Live runs.} Spark starts first; the producer then sends 3 series as 3, 12 or 25 copies at a fixed rate
+        for 15--40\,s, with a 1\,s trigger and up to 50,000 records per batch on \code{local[4]}.
+  \item \textbf{Capacity runs.} 30 metrics (120,990 records) are loaded into the topic before Spark starts; Spark then
+        drains the backlog with at most 20,000 records per batch, so the result is peak throughput, not steady-state
+        latency.
+  \item \textbf{Tuning.} The 17 series are split by alternating file names into a tuning half (9 series, 13 windows) and
+        a test half (8 series, 17 windows), so both halves mix metric types. Parameters are chosen on the tuning half
+        and evaluated once on the test half.
+\end{itemize}
+
+\subsection{Metrics}
+\begin{itemize}
+  \item \textbf{Parity}: missing, extra, duplicate and mismatched records between Spark and the reference (Z-score
+        tolerance $10^{-8}$).
+  \item \textbf{Window recall}: windows with at least one alert, divided by all windows.
+  \item \textbf{False alerts per 1,000 points}: alerts outside every window, per 1,000 scored points. No cool-down is
+        applied, so a long abnormal period produces one alert per point.
+  \item \textbf{NAB score}: as described in Section~\ref{sec:nab-method}.
+  \item \textbf{Latency}: from \code{sent\_at} to the completion of the batch that processed the record (p50, p95), and
+        from \code{sent\_at} to the moment an external observer, polling every second, first sees the alert.
+  \item \textbf{Throughput}: records divided by the processing time to drain the backlog.
+\end{itemize}
+NAB scores here cover 17 series only and must not be compared with the full 58-series NAB leaderboard.

@@ -1,0 +1,59 @@
+\section{Problem analysis and requirements}
+\label{sec:problem}
+
+\subsection{Why a fixed baseline fails}
+Figure~\ref{fig:level-shift} shows the hardest case in the data. On \code{rds\_cpu\_utilization\_e47b3b}, mean CPU is
+13.7 with a standard deviation of 0.5 during the calibration prefix, but 19.9 with a standard deviation of 5.6
+afterwards. A fixed band of $\pm 3\sigma$ around 13.7 is only $\pm 1.5$ wide, so after the first shift almost every
+point falls outside it: the Static detector raises 2,786 false alerts on this one series. A baseline built from recent
+values moves to each new level after a short delay and raises 30.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{level_shift.png}
+\caption{The level-shift problem on \code{rds\_cpu\_utilization\_e47b3b}. Grey: calibration prefix; orange shading:
+labelled windows. Top: the static $\pm 3\sigma$ band. Bottom: the rolling $\pm 3\sigma$ band from the previous 100
+values, which widens briefly after each spike or shift and then follows the new level.}
+\label{fig:level-shift}
+\end{figure}
+
+The figure also shows the price of adapting. After a spike the rolling band widens for the next 100 values, so a
+second anomaly soon after the first can be missed, and a slow drift can be absorbed into the baseline. This trade-off
+between adaptation and sensitivity is measured in Section~\ref{sec:res-tuning}.
+
+\subsection{Why streaming makes the problem harder}
+In a batch setting the whole series is available, so a detector could compute statistics over all of it, look ahead,
+or sort it first. In a stream none of this is possible:
+\begin{itemize}
+  \item each value must be scored when it arrives, using only earlier values;
+  \item records of one metric arrive in many micro-batches, so the history must survive between batches;
+  \item records can arrive late, twice, or not at all, and a single bad record must not corrupt a metric's history;
+  \item a crash in the middle of the stream must not lose or duplicate alerts;
+  \item processing must keep up with the input rate, or the Kafka backlog grows without bound.
+\end{itemize}
+
+\subsection{Requirements}
+Table~\ref{tab:requirements} turns the four problems of the brief and the constraints above into requirements, each
+with the place where it is met and the evidence that checks it.
+
+\begin{table}[H]
+\centering
+\caption{Requirements derived from the brief, with design response and evidence.}
+\label{tab:requirements}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.6cm}YY>{\raggedright\arraybackslash}p{3.3cm}}
+\toprule
+ID & Requirement & Design response & Evidence \\
+\midrule
+R1 & Adapt to changing normal levels (dynamic patterns) & Rolling Z-score over the previous 100 values & False alerts per 1,000, Sec.~\ref{sec:res-quality} \\
+R2 & Balance recall and false alarms (reliability) & Per-metric baselines; threshold and $N$ tuned on held-out data & Tuning, Sec.~\ref{sec:res-tuning} \\
+R3 & Alert within about a second (latency) & 1\,s trigger; batches that finish inside it & p50/p95 latency, Sec.~\ref{sec:res-latency} \\
+R4 & Stay stable as load grows (scalability) & Bounded state; parallel scoring by metric key & Kafka lag, throughput, Sec.~\ref{sec:res-throughput} \\
+R5 & Score each value only from earlier values & Score first, then add to history & Unit test, parity \\
+R6 & Keep per-metric history across micro-batches & State in \code{applyInPandasWithState} and checkpoint & Parity across batch sizes \\
+R7 & Reject bad, late and duplicate records safely & Validation, sequence and ordering checks & Unit tests \\
+R8 & Survive a crash without losing or duplicating output & Checkpoint plus atomic file sink & Recovery test, Sec.~\ref{sec:res-recovery} \\
+R9 & Make every result reproducible & One engine for Spark and reference; scripted assessment & JSON files in \code{assess/results} \\
+\bottomrule
+\end{tabularx}
+\end{table}

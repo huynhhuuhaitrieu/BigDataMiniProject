@@ -1,0 +1,91 @@
+\section{Data}
+\label{sec:data}
+
+\subsection{Source: the Numenta Anomaly Benchmark}
+The Numenta Anomaly Benchmark (NAB)~\cite{lavin, nabrepo} is a public benchmark for streaming anomaly detection. It
+contains 58 real and artificial time series, each a CSV file with a \code{timestamp} and a \code{value} column, plus
+expert labels that mark known incidents. NAB was designed for online detectors: a detector must decide about each
+point using only the past, which matches the streaming setting of this project.
+
+The project uses the whole \code{realAWSCloudwatch} subset: 17 series of server metrics collected by Amazon
+CloudWatch, sampled every 5 minutes between October 2013 and April 2014. The brief asks for ``server metrics including
+CPU utilisation'', so CPU is one family among several, not a limit.
+
+\begin{table}[H]
+\centering
+\caption{The 17 series of the \code{realAWSCloudwatch} subset.}
+\label{tab:data}
+\begin{tabular}{lrrl}
+\toprule
+Metric family & Series & Windows & Records per series \\
+\midrule
+EC2 CPU utilisation & 8 & 12 & 4,032 \\
+RDS CPU utilisation & 2 & 4 & 4,032 \\
+EC2 disk write bytes & 2 & 4 & 4,032 and 4,730 \\
+EC2 network in & 3 & 5 & 1,243 to 4,730 \\
+ELB request count & 1 & 2 & 4,032 \\
+Auto-scaling group (\code{grok\_asg\_anomaly}) & 1 & 3 & 4,621 \\
+\midrule
+Total & 17 & 30 & 67,740 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{data_overview.png}
+\caption{All 17 series. Shaded bands are the labelled anomaly windows. The series differ in scale by eight orders of
+magnitude and show spikes, level shifts, on--off patterns and long flat stretches.}
+\label{fig:data-overview}
+\end{figure}
+
+\subsection{Labels}
+NAB labels each incident as a \emph{window} rather than a single point (\code{labels/combined\_windows.json}). A window
+is centred on the labelled anomaly and its total length is 10\% of the series divided by the number of anomalies in it.
+Windows reflect that an incident is a period: a detector ``catches'' an incident if it raises at least one alert
+inside the window, and earlier alerts inside the window score more. One series (\code{ec2\_cpu\_utilization\_c6585a})
+has no window at all, so any alert on it is a false alert.
+
+\subsection{Characteristics that shape the design}
+Figure~\ref{fig:data-overview} shows the properties that the detector must handle:
+\begin{itemize}
+  \item \textbf{Different scales.} CPU is a percentage, while disk and network bytes reach $10^8$. A single global
+        threshold is meaningless, so every statistic is kept \emph{per metric}.
+  \item \textbf{Level shifts.} Several series move to a new normal level and stay there, for example
+        \code{rds\_cpu\_utilization\_e47b3b}, \code{grok\_asg\_anomaly} and \code{ec2\_cpu\_utilization\_ac20cd}. This is
+        the ``dynamic data patterns'' problem.
+  \item \textbf{Spikes.} Short isolated peaks, both inside and outside labelled windows.
+  \item \textbf{Flat stretches.} Long runs of the same value (for example zero disk writes) give a standard deviation of
+        zero, where a Z-score is undefined.
+  \item \textbf{Bursty on--off signals.} Disk and network series alternate between zero and large bursts, so their
+        distribution is far from normal.
+\end{itemize}
+
+\subsection{Calibration split}
+The Static detector needs a baseline before it can score. For each series, the first 15\% of records (10,149 records
+in total) form a \emph{calibration prefix}: their mean and population standard deviation become the static baseline,
+and these records are never scored for quality, so the detector is not tested on its own training data. The same
+records warm up the rolling history. Both detectors are evaluated on the remaining 57,591 records.
+
+\subsection{Message contract for streaming}
+\label{sec:contract}
+The replay producer (\code{script/replay\_anomaly.py}) turns each CSV row into a JSON message. One example:
+\begin{lstlisting}[language=json]
+{"run_id": "base",
+ "metric_id": "realAWSCloudwatch/rds_cpu_utilization_e47b3b.csv",
+ "source_metric_id": "realAWSCloudwatch/rds_cpu_utilization_e47b3b.csv",
+ "event_id": "base:realAWSCloudwatch/rds_cpu_utilization_e47b3b.csv:150",
+ "sequence": 150, "event_time": "2014-04-10T12:32:00+00:00",
+ "value": 14.0, "is_control": false, "sent_at": "2026-12-06T21:18:54.748577+00:00"}
+\end{lstlisting}
+\begin{itemize}
+  \item \code{metric\_id} is the NAB file path, so evaluation joins directly to the label file. It is also the Kafka
+        message key, so all records of one metric go to the same partition and keep their order.
+  \item \code{sequence} increases by one per metric and lets the detector reject duplicates.
+  \item \code{event\_time} is the original NAB timestamp, interpreted as UTC; \code{sent\_at} is the stream time used for
+        latency.
+  \item For load tests the producer can send $k$ copies of each series as independent metrics
+        (\code{metric\_id\#replica=i}). Copies add workload but no new evidence about accuracy.
+  \item After the data, control messages with \code{is\_control = true} advance event time so that a buffered detector
+        can drain its last events. They never enter a baseline or a quality metric.
+\end{itemize}

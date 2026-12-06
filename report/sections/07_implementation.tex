@@ -1,0 +1,115 @@
+\section{Implementation}
+\label{sec:implementation}
+
+\subsection{Technology stack}
+\begin{table}[H]
+\centering
+\caption{Software used.}
+\label{tab:stack}
+\begin{tabular}{ll}
+\toprule
+Component & Version \\
+\midrule
+Apache Spark (PySpark) with \code{spark-sql-kafka-0-10} & 3.5.1 \\
+Apache Kafka and ZooKeeper (Confluent Platform, Docker Compose) & 7.4.0 \\
+Java (required by Spark 3.5.1) & 17 \\
+Python & 3.11 or 3.12 \\
+pandas / PyArrow (for \code{applyInPandasWithState}) & $<$2.3 / $<$20 \\
+kafka-python (producer) & 2.x \\
+matplotlib (charts) & 3.8--3.10 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Code organisation}
+The detector is a small package of pure Python with no Spark dependency in its core, so it runs the same way inside
+Spark, in the sequential reference and in unit tests.
+
+\begin{table}[H]
+\centering
+\caption{Repository layout of the anomaly pipeline.}
+\label{tab:code}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.6cm}Y}
+\toprule
+File & Role \\
+\midrule
+\code{anomaly\_detection/engine.py} & \code{MetricEngine}: per-metric state machine (validate, order, score, update) \\
+\code{anomaly\_detection/statistics.py} & \code{RollingHistory} (Welford moments) and the scoring rule \\
+\code{anomaly\_detection/calibration.py} & Static baselines with content hashes \\
+\code{anomaly\_detection/config.py} & Validated \code{DetectorConfig} with a version hash \\
+\code{anomaly\_detection/events.py} & Message contract and timestamp parsing \\
+\code{anomaly\_detection/stateful.py} & Spark adapter: \code{applyInPandasWithState}, schemas, timeouts \\
+\code{anomaly\_detection/progress.py} & Non-blocking query progress listener \\
+\code{anomaly\_detection/replay.py} & Ordered merge of series, replicas, control events \\
+\code{anomaly\_detection/evaluation.py} & Committed-sink reader, window metrics, latency \\
+\code{anomaly\_detection/nab.py} & Adapter to the upstream NAB scorer \\
+\code{anomaly\_detection/runtime.py} & Locates Java 17 for Spark child processes \\
+\code{script/*\_anomaly.py}, \code{run\_detection.py} & Command-line steps of the pipeline \\
+\code{tests/} & 7 unit tests and 2 real-Spark tests \\
+\code{assess/run\_assessment.py} & Runs every experiment and writes \code{assess/results/*.json} \\
+\code{webui/server.py} & Local demo website (standard library only) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Pipeline steps}
+A run is a sequence of commands, each reading the previous step's files. The web demo runs the same commands from
+buttons.
+\begin{enumerate}
+  \item \textbf{Calibrate}: \code{calibrate\_anomaly.py} writes the calibration artifact.
+  \item \textbf{Create topic}: one Kafka topic per run, with the chosen number of partitions.
+  \item \textbf{Detect}: \code{run\_detection.py} starts the Spark query, which waits for data.
+  \item \textbf{Replay}: \code{replay\_anomaly.py} sends the series to Kafka (and optionally to a JSON Lines file).
+  \item \textbf{Reference}: \code{reference\_anomaly.py} scores the JSON Lines file sequentially.
+  \item \textbf{Compare}: \code{compare\_anomaly.py} checks Spark output against the reference.
+  \item \textbf{Evaluate}: \code{evaluate\_anomaly.py} computes window metrics, latency and the NAB score.
+\end{enumerate}
+
+\subsection{Testing}
+\begin{table}[H]
+\centering
+\caption{Automated tests (9 of 9 pass; the last two start a real Spark session).}
+\label{tab:tests}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{6.4cm}Y}
+\toprule
+Test & What it checks \\
+\midrule
+\code{prior\_history\_and\_flat\_jump} & The current value is not in its own baseline; a jump from a flat signal is caught \\
+\code{numerical\_reference\_with\_eviction} & Running moments match a direct calculation over 2,000 updates \\
+\code{state\_survives\_batches\_and\_restart} & Splitting into batches and restoring state gives the same result as one pass \\
+\code{buffer\_reorders\_across\_batches\_and\_drains} & Out-of-order input is released in event-time order \\
+\code{late\_duplicate\_invalid\_and\_unknown...} & Bad records are rejected and leave the history unchanged \\
+\code{per\_metric\_isolation\_and\_config\_guard} & Metrics do not share state; a changed configuration is refused \\
+\code{window\_evaluation\_has\_distinct...} & Hits and false alerts are counted correctly \\
+\code{restart\_matches\_sequential\_reference...} (Spark) & Stop and restart: output matches the reference, committed once \\
+\code{watermark\_timeout\_drains\_out\_of\_order...} (Spark) & Spark's watermark and timeout release late values correctly \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The web demo adds ten visual correctness scenarios (calibration prefix, warm-up, score-before-update, flat baseline,
+rejections, out-of-order input, metric isolation, batch splitting, buffering and configuration change), all passing.
+
+\subsection{Code review and refactoring}
+\label{sec:review}
+Before writing this report the code was reviewed again, with the rule that no result may change. Each change was
+checked by running all 67,740 records through the sequential reference before and after: the two outputs are
+byte-identical, the aggregate results still equal the published ones (26/30 and 28/30 incidents, 91.5 and 14.6 false
+alerts per 1,000), and the 7 unit tests pass.
+\begin{itemize}
+  \item \textbf{Engine.} The ordering key (event time in ms, sequence) is now computed once per pending record and
+        reused for sorting and checking, instead of parsing each timestamp several times. A truthiness test on the
+        last key was replaced by an explicit \code{is not None} check, matching the rest of the method.
+  \item \textbf{Shared runtime helper.} The web demo and the assessment script each had their own Java 17 search. Both
+        now use \code{anomaly\_detection/runtime.py}, which also builds \code{PATH} with the platform separator.
+  \item \textbf{Clean-up.} Unused imports were removed from four files; a tracked Python bytecode file and an empty
+        editor scratch file were deleted, and \code{\_\_pycache\_\_/} was added to \code{.gitignore}.
+\end{itemize}
+
+The review also measured where time goes. Run alone on one CPU thread of a separate Windows laptop, with state
+serialised to JSON and restored every 400 records as Spark does, the engine scores about 117,000 records/s. That is
+roughly nine times the 13,000 records/s that Spark reaches with 4 cores (Section~\ref{sec:res-throughput}). The Z-score
+arithmetic is therefore not the bottleneck; the cost lies in moving rows between the JVM and Python, building pandas
+frames, the shuffle and the per-batch commit. Section~\ref{sec:discussion} returns to this.

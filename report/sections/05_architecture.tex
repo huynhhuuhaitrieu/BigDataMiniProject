@@ -1,0 +1,161 @@
+\section{System architecture design}
+\label{sec:architecture}
+
+\subsection{Overview}
+The system follows the brief's pipeline and the four-tier streaming architecture of the course
+(Figure~\ref{fig:arch}). Records flow from NAB files through a replay producer into a Kafka topic, and Spark reads them
+in micro-batches, scores them in one stateful operator and appends the results to a Parquet sink. Evaluation tools and
+a web demo read that sink.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=5mm and 5mm, box/.append style={text width=3.9cm}]
+  \node[box] (nab) {\textbf{NAB CSV files}\\17 CloudWatch series\\67,740 records};
+  \node[box, right=of nab] (replay) {\textbf{Python replay}\\\code{replay\_anomaly.py}\\fixed rate, event-time order};
+  \node[box, right=of replay] (kafka) {\textbf{Kafka topic}\\Confluent 7.4 in Docker\\key = \code{metric\_id}};
+  \node[box, below=15mm of nab] (parse) {\textbf{Parse and key}\\raw JSON string\\key = \code{metric\_id}\\watermark column};
+  \node[mainbox, right=of parse] (detect) {\textbf{Stateful detection}\\\code{applyInPandasWithState}\\per metric: last 100 values\\static and rolling Z-score};
+  \node[box, right=of detect] (sink) {\textbf{Parquet sink}\\append, exactly-once\\scored and rejected rows\\\code{record\_status}};
+  \node[box, below=11mm of parse] (cal) {\textbf{Calibration artifact}\\mean and $\sigma$ of the\\first 15\% per metric};
+  \node[box, right=of cal] (ckpt) {\textbf{Checkpoint}\\offsets, commits, state\\contract file};
+  \node[box, right=of ckpt] (eval) {\textbf{Evaluation and demo}\\window recall, NAB score\\observer, web demo};
+  \begin{scope}[on background layer]
+    \node[draw=boxline, rounded corners=4pt, fill=tint, inner sep=5pt, fit=(parse)(detect)(sink),
+          label={[anchor=south east, font=\footnotesize\bfseries]north east:Spark Structured Streaming, trigger 1\,s}] {};
+  \end{scope}
+  \draw[arr] (nab) -- (replay);
+  \draw[arr] (replay) -- (kafka);
+  \draw[arr] (kafka.south) -- ++(0,-4mm) -| (parse.north);
+  \draw[arr] (parse) -- (detect);
+  \draw[arr] (detect) -- (sink);
+  \draw[arr, {Stealth[length=2.2mm]}-{Stealth[length=2.2mm]}] (detect.south) -- (ckpt.north);
+  \draw[arr] (cal.north) -- ++(0,3mm) -| ([xshift=-8mm]detect.south);
+  \draw[arr] (sink.south) -- (eval.north);
+\end{tikzpicture}
+\caption{System architecture. All detection happens in one stateful Spark operator.}
+\label{fig:arch}
+\end{figure}
+
+Table~\ref{tab:tiers} places each component in the four tiers of the data streaming lecture.
+
+\begin{table}[H]
+\centering
+\caption{Components by streaming tier.}
+\label{tab:tiers}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{3.8cm}Y}
+\toprule
+Tier & Component & Responsibility \\
+\midrule
+Collection & Replay producer (\code{replay\_anomaly.py}) & Read CSV, build messages, send at a fixed rate in event-time order, record a run manifest \\
+Message queuing & Kafka broker and ZooKeeper (Docker Compose) & Durable, replayable, partitioned log; decouples producer and consumer \\
+Analysis & Spark Structured Streaming (\code{run\_detection.py}, \code{stateful.py}, \code{engine.py}) & Parse, key, order, score, keep state, write output \\
+Data access & Parquet sink with \code{\_spark\_metadata}; evaluation scripts; web demo & Read only committed results; compute quality, latency and NAB score \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Components}
+\paragraph{Calibration.} \code{calibrate\_anomaly.py} computes, for each series, the mean and population standard
+deviation of the first 15\% of values and saves them with the record count, the last calibration timestamp and a
+SHA-256 hash of the source file. An identifier hashed from this content makes the artifact tamper-evident: loading an
+edited artifact fails.
+
+\paragraph{Replay producer.} The producer merges all selected series by event time with a heap, so the topic receives
+records in global time order, as a live fleet would produce them. It throttles to a target rate (records/s across all
+metrics), uses acknowledged sends (\code{acks=all}) with batching, and writes a manifest with the arguments, machine and
+achieved rate. Optional block shuffling injects bounded disorder for out-of-order tests.
+
+\paragraph{Kafka.} One topic per experiment run avoids mixing data from different runs. Messages are keyed by
+\code{metric\_id}, so Kafka's partitioner sends each metric to one partition and preserves its order.
+
+\paragraph{Spark job.} \code{run\_detection.py} reads the topic (or a directory of JSON files for local validation),
+extracts the key and event time with \code{get\_json\_object}, groups by key and calls the detector through
+\code{applyInPandasWithState}. Detector code ships to executors as a zip with \code{addPyFile}. A query listener writes
+per-batch progress (input rows, durations, state size) to a JSON Lines file on a background thread so that logging
+never blocks processing.
+
+\paragraph{Sink.} Each output row stores the full scored record as a JSON payload plus a few columns for filtering:
+\code{run\_id}, \code{metric\_id}, \code{event\_id}, \code{record\_status} and the batch start time.
+
+\paragraph{Evaluation and observation.} \code{reference\_anomaly.py} scores the same JSON Lines input sequentially
+without Spark, \code{compare\_anomaly.py} checks Spark output against it record by record, \code{evaluate\_anomaly.py}
+computes window metrics and the NAB score, and \code{observe\_anomaly.py} polls the sink to time when alerts become
+visible.
+
+\subsection{Data flow in one micro-batch}
+Figure~\ref{fig:batch} shows what happens at each trigger.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=4mm, every node/.style={box, text width=12.6cm, align=left}]
+  \node (s1) {\textbf{1. Plan.} The driver reads the latest Kafka offsets (at most \code{maxOffsetsPerTrigger}) and writes
+    the batch's offset range to \code{checkpoint/offsets/<batch>} \emph{before} processing.};
+  \node[below=of s1] (s2) {\textbf{2. Read and key.} Executors read the offset range, keep the raw JSON string and extract
+    \code{metric\_id} and \code{event\_time}.};
+  \node[below=of s2] (s3) {\textbf{3. Shuffle.} Rows are hash-partitioned by \code{metric\_id} into
+    \code{spark.sql.shuffle.partitions} tasks, so all new rows of one metric meet in one task.};
+  \node[mainbox, below=of s3] (s4) {\textbf{4. Score.} For each metric with new rows, Spark calls the Python function with
+    the rows (as pandas frames through Arrow) and the metric's state. The engine restores its history, orders and
+    validates the rows, scores each one before adding it to the history, and returns the output rows and the new state.};
+  \node[below=of s4] (s5) {\textbf{5. Commit.} Output files are written, the sink's metadata log records them atomically,
+    the new state version is saved, and \code{checkpoint/commits/<batch>} marks the batch done.};
+  \foreach \a/\b in {s1/s2, s2/s3, s3/s4, s4/s5} \draw[arr] (\a) -- (\b);
+\end{tikzpicture}
+\caption{One micro-batch. A crash before step 5 replays the same offset range on restart.}
+\label{fig:batch}
+\end{figure}
+
+\subsection{Design decisions}
+\begin{table}[H]
+\centering
+\caption{Main design decisions and their reasons.}
+\label{tab:decisions}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.2cm}Y}
+\toprule
+Decision & Reason \\
+\midrule
+One stateful operator for both detectors & Both detectors read the same ordered stream; separate branches would need a stream--stream join to recombine them, which adds state and latency. \\
+Arbitrary state, not Spark windows & The rolling baseline is the previous $N$ \emph{records}, a count-based window. Spark's built-in windows are time-based and aggregate; they cannot score each record against the records before it. \\
+Key by metric everywhere & Statistics are only meaningful per metric (scales differ by $10^8$). The same key gives Kafka ordering, Spark shuffle grouping and state isolation. \\
+One sink with \code{record\_status} & Scored, rejected and control rows commit together. Two sinks could commit independently and disagree after a crash. \\
+Raw JSON kept until the engine & Parsing inside the engine lets invalid messages become ``rejected'' rows with a reason instead of being dropped silently by a schema. \\
+One engine for Spark and reference & The sequential reference runs the same code, so any difference in output can only come from streaming (batching, ordering, state, restart). \\
+Checkpoint contract file & The detector configuration and calibration are saved in the checkpoint. A restart with different settings is refused, because old state would silently mix two configurations. \\
+Bounded state & History is capped at $N$ values per metric and the pending buffer at a fixed size, so memory does not grow with stream length. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Deployment}
+For the experiments, Kafka and ZooKeeper run in Docker Compose (Confluent Platform 7.4), and Spark runs in local mode
+on the host (\code{local[N]}, where $N$ is the number of worker threads). Local mode runs the driver and executors in
+one JVM but uses the same planner, shuffle, state store and checkpoint code as any other Spark deployment. The Compose file also defines a
+Spark master and worker, Airflow, Schema Registry and Control Center, which the original ingestion pipeline uses.
+
+\subsection{Evolution from the original pipeline}
+The repository started with an ingestion pipeline (README sections 1--8): an Airflow DAG or a script sent one NAB file
+to the topic \code{nab\_raw}, and a Spark job copied the parsed records to JSON files. A standalone \code{detection.py}
+scored a CSV file offline. Table~\ref{tab:evolution} lists what the anomaly pipeline added; the original files are kept
+unchanged.
+
+\begin{table}[H]
+\centering
+\caption{Original ingestion pipeline versus the anomaly detection pipeline.}
+\label{tab:evolution}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{3.2cm}YY}
+\toprule
+Aspect & Original pipeline & Anomaly pipeline \\
+\midrule
+Detection & Offline, whole file in memory & Online, one record at a time inside Spark \\
+History & Lost between calls & Kept per metric in the checkpoint \\
+Metrics & One history for everything & Separate state per metric \\
+Ordering & Assumed & Explicit ordering key, late and duplicate rejection \\
+Flat signal & No score & Absolute-tolerance rule \\
+Evaluation & Exact timestamp match & NAB windows plus official NAB score \\
+Evidence & None & Parity, quality, latency, throughput, recovery \\
+\bottomrule
+\end{tabularx}
+\end{table}

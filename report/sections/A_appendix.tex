@@ -1,0 +1,51 @@
+\section{How to run}
+\label{app:run}
+The pipeline needs Linux or macOS tools (Java 17, Docker, POSIX process groups). On Windows, use WSL2 with Ubuntu and
+Docker Desktop's WSL integration. Inside the project folder:
+
+\begin{lstlisting}[language=bash]
+# one-time setup (Ubuntu / WSL2)
+sudo apt install -y openjdk-17-jdk python3-venv
+python3 -m venv .venv-anomaly
+.venv-anomaly/bin/pip install -r requirements-anomaly.txt
+
+# tests (the second command also starts real Spark sessions)
+.venv-anomaly/bin/python -m unittest discover -s tests -v
+RUN_SPARK_TESTS=1 .venv-anomaly/bin/python -m unittest discover -s tests -v
+
+# Kafka, then the full assessment (about 1 hour), then charts
+docker compose up -d zookeeper broker
+.venv-anomaly/bin/python assess/run_assessment.py tests quality nab tuning sensitivity
+.venv-anomaly/bin/python assess/run_assessment.py live recovery capacity settings
+.venv-anomaly/bin/python assess/run_assessment.py charts
+
+# demo website at http://127.0.0.1:8790
+.venv-anomaly/bin/python webui/server.py
+
+# figures of this report, then the PDF (XeLaTeX)
+.venv-anomaly/bin/python report/make_figures.py
+cd report && latexmk main.tex
+\end{lstlisting}
+Step-by-step commands for a single run are in \code{design/anomaly\_pipeline\_runbook.md}.
+
+\section{Team contributions}
+\begin{table}[H]
+\centering
+\caption{Task allocation (from the group's task tracker, tasks T01--T16).}
+\label{tab:team}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.2cm}YY}
+\toprule
+Member & Main tasks & Outputs \\
+\midrule
+Nguyen Tan Bao Le (2670317) & NAB data preparation, static and rolling detectors, accuracy evaluation, results
+  write-up (T01, T04, T06, T09, T13) & Detector core, quality and NAB results \\
+Huynh Huu Hai Trieu (2570347) & Kafka and Spark setup, replay producer, integration, speed tests, demo (T02, T05,
+  T08, T10, T14) & Running pipeline, live and capacity benchmarks, web demo \\
+Nguyen Le Hoang Hung (2570214) & Spark concepts and system diagram, windows and state, Spark settings experiments,
+  result interpretation, intro slides (T03, T07, T11, T12, T15) & Seminar, \code{settings} stage, slide decks,
+  this report \\
+All members & Joint review and rehearsal (T16) & Submission package \\
+\bottomrule
+\end{tabularx}
+\end{table}
