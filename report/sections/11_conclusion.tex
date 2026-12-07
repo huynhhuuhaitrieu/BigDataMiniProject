@@ -1,0 +1,28 @@
+\section{Conclusion and future work}
+\label{sec:conclusion}
+
+The group built and measured a real-time anomaly detection pipeline with the stack the brief requires: NAB data
+replayed into Kafka and scored by Spark Structured Streaming. All 20 targets of the brief and the design proposal are
+met with measured evidence.
+
+The main results are:
+\begin{itemize}
+  \item \textbf{Correct streaming.} Spark kept per-metric state correct across micro-batches, through Kafka and after a
+        hard crash, with 0 differences from a sequential reference on 67,740 records.
+  \item \textbf{Adaptive detection.} The Rolling Z-score handled drifting baselines far better than the Static one:
+        28 of 30 incidents with 14.6 false alerts per 1,000 points, against 26 of 30 with 91.5.
+  \item \textbf{Low latency.} Alerts were processed in about one second at 1,000--10,000 records/s, with zero Kafka lag.
+  \item \textbf{Understood limits.} Throughput reaches about 13,000 records/s at 4 cores and is limited by per-batch and
+        JVM--Python overhead, not by the detector.
+\end{itemize}
+
+The project applied the course's data streaming architecture, Kafka's partitioned log, Spark's keyed shuffle and
+checkpoint-based fault tolerance, event-time ordering with watermarks, and one-pass, bounded-memory computation.
+
+\paragraph{Future work.}
+\begin{enumerate}
+  \item Group consecutive alerts into events with a cool-down, which should raise the NAB score most.
+  \item Run the pending trigger and shuffle-partition experiment to map the latency--throughput curve.
+  \item Try robust or seasonal baselines for bursty series, or cluster metrics with similar behaviour (course
+        Ch.\,8) to share baselines.
+\end{enumerate}

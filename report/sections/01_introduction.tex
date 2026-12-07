@@ -1,0 +1,76 @@
+\section{Introduction}
+\label{sec:intro}
+
+\subsection{Context}
+Modern services run on fleets of virtual machines, databases and load balancers. Each one emits operational metrics
+such as CPU utilisation, disk writes, network traffic and request counts every few minutes or seconds. Together they
+form a stream that never ends and grows with the fleet: the \emph{velocity} and \emph{volume} dimensions of big data
+from the first lecture of the course~\cite{lec-review}.
+
+Operators need to know when a metric behaves unusually, because an unusual metric often precedes an outage. Checking
+dashboards by hand does not scale, and fixed thresholds such as ``alert when CPU $>$ 90\%'' break when the normal level
+of a metric changes. The group therefore built an automatic detector that reads metrics as they arrive and raises an
+alert within about a second.
+
+This is a \emph{soft} real-time system in the classification of the data streaming lecture~\cite{lec-stream}: a late
+alert loses value but does not cause failure, so latencies of a second are acceptable while minutes are not.
+
+\subsection{Problem statement}
+The project brief (\code{design/brief.pdf}) names four problems that the system must solve:
+\begin{enumerate}
+  \item \textbf{Dynamic data patterns.} The normal level of a metric changes over time, for example after a deployment
+        or a change in traffic. A detector with a fixed notion of ``normal'' raises an alert on every point after such
+        a shift.
+  \item \textbf{Detection reliability.} A detector must catch real incidents (high recall) without flooding operators
+        with false alarms. The two goals pull in opposite directions.
+  \item \textbf{Processing latency.} An alert is only useful while the incident is still happening, so the time from
+        a measurement arriving to its alert must be short.
+  \item \textbf{Streaming scalability.} The system must stay stable when the number of metrics or the input rate grows,
+        without the queue of unprocessed data growing without bound.
+\end{enumerate}
+Section~\ref{sec:problem} turns these problems into concrete requirements.
+
+\subsection{Objectives and evaluation targets}
+The brief fixes the pipeline \emph{NAB CSV $\rightarrow$ Python replay $\rightarrow$ Kafka $\rightarrow$ Spark
+Structured Streaming $\rightarrow$ anomaly alerts}, two detectors (Static and Rolling Z-score) and the evaluation
+targets in Table~\ref{tab:targets}. The design proposal (\code{design/anomaly\_detection\_enhancement\_proposal.md})
+adds four milestones with acceptance criteria: a detector contract, an ordered Spark stream that matches a sequential
+reference, recovery and out-of-order handling, and reproducible evaluation. Together these give 20 targets, all of
+which are implemented and measured.
+
+\begin{table}[H]
+\centering
+\caption{Evaluation targets from the brief and how this report measures them.}
+\label{tab:targets}
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Target & Measurement \\
+\midrule
+NAB score & Official upstream NAB scorer (revision \code{ea702d7}), standard profile, on 17 series \\
+False-alarm rate & False alerts per 1,000 scored points, per series and overall \\
+Throughput & Records/s at fixed live rates, and while draining a full Kafka backlog \\
+Alert latency & Send-to-processed p50/p95, and the time until an external observer sees the alert \\
+Scalability & 3 input rates; 1, 2, 4 and 8 cores; 1, 4 and 8 Kafka partitions \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Contributions}
+\begin{itemize}
+  \item A runnable end-to-end pipeline with Kafka and Spark Structured Streaming, where all detection runs inside one
+        stateful operator (\code{applyInPandasWithState}) keyed by metric.
+  \item A single detector engine reused by Spark, by a sequential reference and by the evaluation tools, which makes
+        record-by-record parity checks possible.
+  \item Explicit handling of event time: ordered and watermark-buffered modes, and rejection of duplicate, late,
+        invalid and unknown events without corrupting state.
+  \item Measured evidence for every target: parity, window recall, false alerts, the official NAB score, tuning on
+        held-out data, latency, throughput across Spark settings, and crash recovery.
+  \item A mapping from each design decision to the course lectures (Section~\ref{sec:background}).
+\end{itemize}
+
+\subsection{Report structure}
+Section~\ref{sec:background} reviews the course knowledge the project uses. Sections~\ref{sec:data}
+and~\ref{sec:problem} describe the data and the problem in detail. Section~\ref{sec:architecture} presents the
+system architecture, Section~\ref{sec:methods} the detection algorithms and streaming design, and
+Section~\ref{sec:implementation} the implementation. Sections~\ref{sec:experiments} to~\ref{sec:discussion} cover
+the experiments, results and discussion, and Section~\ref{sec:conclusion} concludes.

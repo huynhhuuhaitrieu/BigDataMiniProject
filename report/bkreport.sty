@@ -1,0 +1,124 @@
+% bkreport.sty — HCMUT report style, same setup as the group's other coursework reports
+% (Software Architecture, Deep Learning). This copy writes the body in English. Compile with XeLaTeX.
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{bkreport}[2026/12/07 HCMUT coursework report style, English body]
+
+% ---------- Fonts & language ----------
+\RequirePackage{fontspec}
+\setmainfont{texgyretermes}[
+  Extension      = .otf,
+  UprightFont    = *-regular,
+  BoldFont       = *-bold,
+  ItalicFont     = *-italic,
+  BoldItalicFont = *-bolditalic]
+\setsansfont{texgyreheros}[
+  Extension      = .otf,
+  UprightFont    = *-regular,
+  BoldFont       = *-bold,
+  ItalicFont     = *-italic,
+  BoldItalicFont = *-bolditalic]
+\RequirePackage[english]{babel}
+
+% ---------- Page layout ----------
+\RequirePackage[a4paper, top=2.5cm, bottom=2.5cm, left=2.5cm, right=2.2cm, headheight=14pt]{geometry}
+\RequirePackage{setspace}
+\setstretch{1.2}
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0pt}
+\setlength{\emergencystretch}{3em}
+
+% ---------- Packages ----------
+\RequirePackage{amsmath, amssymb}
+\RequirePackage{graphicx}
+\RequirePackage{xcolor}
+\RequirePackage{booktabs, tabularx, array, multirow}
+\RequirePackage{caption}
+\RequirePackage{subcaption}
+\RequirePackage{enumitem}
+\RequirePackage{listings}
+\RequirePackage{float}
+\RequirePackage{fancyhdr}
+\RequirePackage[numbers, sort&compress]{natbib}
+\RequirePackage{hyperref}
+\RequirePackage{xurl}
+
+\definecolor{bkblue}{RGB}{3, 46, 125}
+\definecolor{codebg}{RGB}{245, 245, 245}
+
+\hypersetup{colorlinks=true, linkcolor=bkblue, citecolor=bkblue, urlcolor=bkblue}
+
+\captionsetup{font=small, labelfont=bf}
+\setlist{nosep, leftmargin=1.5em}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single, rulecolor=\color{black!20},
+  columns=fullflexible, keepspaces=true,
+  breaklines=true, aboveskip=0.6em, belowskip=0.6em,
+  xleftmargin=0.5em, xrightmargin=0.5em}
+
+% ---------- Header / footer ----------
+\newcommand{\reporttitleshort}{}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Ho Chi Minh City University of Technology -- Faculty of CSE}
+\fancyhead[R]{\small \reporttitleshort}
+\fancyfoot[C]{\small Page \thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% ---------- Shortcuts ----------
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+
+% ---------- Group information ----------
+\newcommand{\coursename}{Big Data}
+\newcommand{\coursecode}{CO5135}
+\newcommand{\semester}{Semester 261 (2026--2027)}
+\newcommand{\lecturer}{PhD. Thoai Nam}
+\newcommand{\groupname}{261\_05}
+\newcommand{\members}{%
+  Nguyen Tan Bao Le & 2670317 \\
+  Huynh Huu Hai Trieu & 2570347 \\
+  Nguyen Le Hoang Hung & 2570214 \\}
+
+% ---------- Cover page ----------
+% \makecover{<report title>}{<subtitle>}{<date line>}
+\newcommand{\makecover}[3]{%
+  \begin{titlepage}
+    \centering
+    {\large\bfseries VIETNAM NATIONAL UNIVERSITY -- HO CHI MINH CITY\par}
+    {\large\bfseries HO CHI MINH CITY UNIVERSITY OF TECHNOLOGY\par}
+    {\large\bfseries FACULTY OF COMPUTER SCIENCE AND ENGINEERING\par}
+    \vspace{1.5cm}
+    \IfFileExists{HCMUT_official_logo.png}{%
+      \includegraphics[width=4cm]{HCMUT_official_logo.png}\par}{%
+      \vspace{3cm}}
+    \vspace{1.5cm}
+    {\Large \coursename\ (\coursecode)\par}
+    \vspace{0.3cm}
+    {\large \semester\par}
+    \vspace{1.2cm}
+    \rule{\linewidth}{0.8pt}\par\vspace{0.4cm}
+    {\LARGE\bfseries\color{bkblue} #1\par}
+    \vspace{0.3cm}
+    {\Large #2\par}
+    \vspace{0.3cm}
+    \rule{\linewidth}{0.8pt}\par
+    \vspace{1.5cm}
+    \begin{tabular}{ll}
+      \textbf{Lecturer:} & \lecturer \\[0.4em]
+      \textbf{Group:}    & \groupname \\[0.4em]
+    \end{tabular}\par
+    \vspace{0.5cm}
+    \begin{tabular}{|l|c|}
+      \hline
+      \textbf{Full name} & \textbf{Student ID} \\ \hline
+      \members \hline
+    \end{tabular}\par
+    \vfill
+    {\large #3\par}
+  \end{titlepage}}
+
+\endinput

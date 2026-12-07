@@ -1,0 +1,220 @@
+\section{Results}
+\label{sec:results}
+
+\subsection{Correctness: Spark matches the sequential reference}
+\label{sec:res-parity}
+Spark output matched the sequential reference on every record in all three checks (Table~\ref{tab:parity}). Splitting
+the stream into micro-batches, keeping state in the checkpoint, running in parallel and restarting after a crash do not
+change any decision or score.
+
+\begin{table}[H]
+\centering
+\caption{Record-by-record parity between Spark and the sequential reference.}
+\label{tab:parity}
+\small
+\begin{tabular}{llrrrrr}
+\toprule
+Check & Source & Records & Missing & Extra & Dup. & Mismatch \\
+\midrule
+17 CloudWatch series & JSON Lines files & 67,740 & 0 & 0 & 0 & 0 \\
+3 series $\times$ 3 copies & Kafka, 1,000 records/s & 36,288 & 0 & 0 & 0 & 0 \\
+Crash and restart & Kafka & 12,096 & 0 & 0 & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Detection quality}
+\label{sec:res-quality}
+With default settings the Rolling detector catches more incidents and raises about six times fewer false alerts than
+Static (Table~\ref{tab:quality}).
+
+\begin{table}[H]
+\centering
+\caption{Detection quality, default settings ($\theta = 3$, $N = 100$), 17 series, 57,591 scored points.}
+\label{tab:quality}
+\begin{tabular}{lrr}
+\toprule
+ & Static & Rolling \\
+\midrule
+Incidents caught (window recall) & 26 / 30 (0.87) & 28 / 30 (0.93) \\
+False alerts & 5,270 & 843 \\
+False alerts per 1,000 points & 91.5 & 14.6 \\
+Official NAB score & $-806.9$ & $-58.0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{quality_by_series.png}
+\caption{False alerts and window recall per series. Static's false alerts concentrate on the series with level shifts.}
+\label{fig:quality-series}
+\end{figure}
+
+Figure~\ref{fig:quality-series} shows where the difference comes from. Static's false alerts are concentrated on the
+series whose level shifts: \code{rds\_cpu\_utilization\_e47b3b} (Figure~\ref{fig:level-shift}),
+\code{grok\_asg\_anomaly} and \code{rds\_cpu\_utilization\_cc0c53}. On stable series the two detectors are close, and
+Static is sometimes slightly better because a long, clean calibration gives a tight baseline.
+
+\paragraph{Reading the NAB score.} Both scores are negative, meaning worse than a detector that never alerts. NAB
+charges every alerting point outside a window, and the pipeline alerts on each point above the threshold without
+grouping consecutive alerts into one event, so one long abnormal period is charged many times. Most of Static's
+negative score comes from the level-shift series: $-292.5$ raw points from \code{rds\_cpu\_utilization\_e47b3b},
+$-90.0$ from \code{grok\_asg\_anomaly} and $-59.7$ from \code{rds\_cpu\_utilization\_cc0c53}.
+
+\subsection{Sensitivity and tuning on held-out data}
+\label{sec:res-tuning}
+Figure~\ref{fig:tradeoff} shows the trade-off across thresholds: raising $\theta$ cuts false alerts but eventually
+misses incidents. Every Rolling setting raises fewer false alerts (at most 25.9 per 1,000) than any Static setting (at
+least 76.7), with equal or higher recall at the same threshold.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{tradeoff.png}
+\caption{Recall against false alerts for thresholds 2.5 to 5 and history sizes 50, 100 and 300 (17 series).}
+\label{fig:tradeoff}
+\end{figure}
+
+To choose parameters fairly, the grid of thresholds 3, 4, 5, 6, 8, 10 and 15 with $N$ = 50, 100 and 300 was searched on
+the tuning half only, by official NAB score. The best Rolling setting was $\theta = 6$, $N = 50$; it was then frozen
+and scored once on the held-out half (Figure~\ref{fig:tuning}, Table~\ref{tab:tuning}).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{tuning.png}
+\caption{Left: NAB score on the tuning half for each setting. Right: default versus chosen setting on the held-out half.}
+\label{fig:tuning}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Rolling detector on the 8 held-out series.}
+\label{tab:tuning}
+\begin{tabular}{lrr}
+\toprule
+ & Default ($\theta = 3$, $N = 100$) & Tuned ($\theta = 6$, $N = 50$) \\
+\midrule
+NAB score & $-78.2$ & $-1.1$ \\
+Incidents caught & 16 / 17 (0.94) & 14 / 17 (0.82) \\
+False alerts per 1,000 points & 18.8 & 8.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On held-out data, tuning more than halves the false alerts and lifts the NAB score from $-78.2$ to about zero, at the
+cost of 2 more missed incidents. On all 17 series the tuned setting scores $+15.9$ and catches 25 of 30 incidents with
+6.0 false alerts per 1,000 points. Static cannot be rescued by tuning: its best setting ($\theta = 15$) still scores
+$-399.5$ on the held-out half and catches 3 of 17 incidents, because after a level shift every threshold is wrong for a
+long stretch. All other experiments keep the defaults ($\theta = 3$, $N = 100$).
+
+\subsection{Latency through Kafka}
+\label{sec:res-latency}
+Latency stays near one second while the input rate grows tenfold (Table~\ref{tab:latency}), and the Kafka lag after
+every batch was 0 in all 9 runs: the system keeps up.
+
+\begin{table}[H]
+\centering
+\caption{Live Kafka runs, median of 3 runs (min--max in brackets), trigger 1\,s, \code{local[4]}.}
+\label{tab:latency}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+Rate (target $\rightarrow$ achieved) & Metrics & Send $\rightarrow$ processed p50 & p95 & Alert visible p50 / p95 \\
+\midrule
+1,000 $\rightarrow$ 1,000 /s & 9 & 0.99\,s (0.97--1.00) & 1.47\,s & 1.4\,s / 2.2\,s \\
+5,000 $\rightarrow$ 4,998 /s & 36 & 1.01\,s (0.97--1.09) & 1.47\,s & 2.0\,s / 3.3\,s \\
+10,000 $\rightarrow$ 9,995 /s & 75 & 1.11\,s (1.07--1.37) & 1.71\,s & 2.7\,s / 4.5\,s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{batch_duration.png}
+\caption{Processing time of each micro-batch in one live run per rate. Batches finish in 0.4--0.8\,s, under the 1\,s
+trigger; only the first batch, which includes start-up, is slower.}
+\label{fig:batch-duration}
+\end{figure}
+
+Most of the latency is waiting for the next trigger, not processing: a record arrives at a random moment within the
+1\,s interval and is processed at the next trigger, and batches take 0.4--0.8\,s (Figure~\ref{fig:batch-duration}).
+Because processing time stays below the trigger interval, no backlog builds up; this is the stability condition for
+micro-batch streaming. The alert-visible column adds up to 1\,s from the observer's polling interval and the time to
+list committed files.
+
+\subsection{Throughput and Spark configuration}
+\label{sec:res-throughput}
+Throughput grows with cores up to 4 and then flattens (Figure~\ref{fig:cores}). The number of Kafka partitions changes
+it by only 5--10\% (Table~\ref{tab:partitions}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.82\textwidth, height=6cm,
+  ybar, bar width=1.1cm, bar shift=0pt,
+  ymin=0, ymax=15000, ytick={0,5000,10000,15000}, scaled y ticks=false,
+  yticklabel style={/pgf/number format/1000 sep={\mathord{,}}},
+  ylabel={Records/s},
+  symbolic x coords={1 core,2 cores,4 cores,8 cores},
+  xtick={1 core,2 cores,4 cores,8 cores},
+  axis x line*=bottom, axis y line*=left,
+  ymajorgrids, grid style={draw=gray!25},
+  enlarge x limits=0.18,
+  nodes near coords,
+  nodes near coords style={/pgf/number format/1000 sep={\mathord{,}}},
+  every node near coord/.append style={font=\small, xshift=0.95cm, yshift=-6pt},
+  error bars/y dir=both, error bars/y explicit,
+  error bars/error bar style={black, line width=0.6pt},
+  error bars/error mark options={rotate=90, mark size=3pt, black},
+]
+% whiskers = min-max of 3 runs (assess/results/capacity.json)
+\addplot[fill=muted, draw=none] coordinates {
+  (1 core,8623)   += (0,1)    -= (0,297)
+  (2 cores,11211) += (0,1288) -= (0,19)
+  (8 cores,13067) += (0,1054) -= (0,830)
+};
+\addplot[fill=accent, draw=none] coordinates {
+  (4 cores,13005) += (0,590)  -= (0,50)
+};
+\end{axis}
+\end{tikzpicture}
+\caption{Backlog drain throughput with 4 Kafka partitions (median of 3 runs, whiskers min--max). Speed-up over 1 core:
+1.30$\times$ at 2 cores, 1.51$\times$ at 4, 1.52$\times$ at 8.}
+\label{fig:cores}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Backlog drain by configuration (median of 3 runs).}
+\label{tab:partitions}
+\begin{tabular}{lrr}
+\toprule
+Configuration & Records/s & Range \\
+\midrule
+1 core, 4 partitions & 8,623 & 8,326--8,624 \\
+2 cores, 4 partitions & 11,211 & 11,192--12,499 \\
+4 cores, 4 partitions & 13,005 & 12,955--13,595 \\
+8 cores, 4 partitions & 13,067 & 12,237--14,121 \\
+4 cores, 1 partition & 13,436 & 13,359--13,452 \\
+4 cores, 8 partitions & 12,073 & 11,235--12,232 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+State stayed at about 70\,KB for 30 metrics throughout, independent of the number of records. This drain rate is a
+ceiling with large batches; in the live tests Spark ran steadily at 10,000 records/s with about one second of latency.
+
+\subsection{Fault tolerance}
+\label{sec:res-recovery}
+The producer sent 12,099 records, and Spark read at most 400 per batch (31 batches in total). After 8 committed
+batches the driver and its JVM were killed with \code{kill -9}, giving them no chance to clean up. The same command was
+then started again on the same checkpoint. The first new batch committed 5.9\,s later, and the final output matched the
+reference on 12,096 of 12,096 records with no missing and no duplicate records.
+
+\subsection{Further Spark settings (pending)}
+A second configuration experiment is implemented as the \code{settings} stage of the assessment script. It varies
+the trigger interval (1, 2 and 5\,s) and \code{maxOffsetsPerTrigger} (2,000 and 50,000) at 5,000 records/s, and the
+shuffle partitions (1, 4, 16 and 64) at a fixed 4 cores. The earlier capacity stage set shuffle partitions equal to
+max(cores, Kafka partitions), so it could not separate the two effects; this experiment does. Its results will be
+added once it has been run on a machine with Java 17 and Docker.

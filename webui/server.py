@@ -28,12 +28,13 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from anomaly_detection.calibration import calibrate, load_calibration  # noqa: E402
+from anomaly_detection.calibration import calibrate  # noqa: E402
 from anomaly_detection.config import DetectorConfig  # noqa: E402
 from anomaly_detection.engine import MetricEngine  # noqa: E402
 from anomaly_detection.evaluation import read_scored, window_metrics  # noqa: E402
 from anomaly_detection.events import epoch_ms  # noqa: E402
 from anomaly_detection.replay import metric_events  # noqa: E402
+from anomaly_detection.runtime import java17_home, spark_env  # noqa: E402
 
 DATA = ROOT / 'data'
 RUNS = ROOT / 'anomaly_runs'
@@ -45,33 +46,8 @@ STEPS = ('calibrate', 'topic', 'replay', 'reference', 'detect', 'compare', 'eval
 
 # ---------------------------------------------------------------- environment
 
-def java17_home():
-    current = os.environ.get('JAVA_HOME')
-    if current and '17' in current:
-        return current
-    try:
-        found = subprocess.run(['/usr/libexec/java_home', '-v', '17'], capture_output=True, text=True, timeout=5)
-        # java_home may fall back to a newer JDK; Spark 3.5.1 needs 17 exactly.
-        if found.returncode == 0 and '17' in Path(found.stdout.strip()).name:
-            return found.stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    for prefix in ('/opt/homebrew/opt/openjdk@17', '/usr/local/opt/openjdk@17'):
-        home = Path(prefix) / 'libexec/openjdk.jdk/Contents/Home'
-        if home.is_dir():
-            return str(home)
-    for candidate in Path('/usr/lib/jvm').glob('*17*') if Path('/usr/lib/jvm').is_dir() else []:
-        return str(candidate)
-    return None
-
-
 def child_env():
-    env = dict(os.environ, PYSPARK_PYTHON=sys.executable, PYTHONUNBUFFERED='1')
-    home = java17_home()
-    if home:
-        env['JAVA_HOME'] = home
-        env['PATH'] = f'{home}/bin:' + env.get('PATH', '')
-    return env
+    return spark_env(sys.executable)
 
 
 def docker_ready():

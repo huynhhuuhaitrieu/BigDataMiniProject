@@ -1,0 +1,89 @@
+\section{Background: course knowledge applied}
+\label{sec:background}
+
+This section reviews the concepts from the CO5135 lectures that the project builds on, and says where each one is
+used.
+
+\subsection{From MapReduce to Spark}
+\paragraph{Data-parallel model.} The MapReduce lecture~\cite{lec-mapreduce} presents computation as a \emph{map}
+step that emits key--value pairs, a \emph{shuffle and sort} that groups all values of one key on one worker, and a
+\emph{reduce} step per key. The runtime handles scheduling, data distribution and failures, so the programmer only
+writes the two functions. Our detector has the same shape: every record is keyed by its \code{metric\_id}, Spark
+shuffles records so that all values of one metric meet in one task, and a per-key function scores them. The shuffle is
+also why the setting \code{spark.sql.shuffle.partitions} matters for performance (Section~\ref{sec:res-throughput}).
+
+\paragraph{Computing a mean in a distributed way.} The lecture's ``computing the mean'' examples show that a mean
+cannot be combined directly, because the mean of means is wrong; instead each combiner emits a \emph{(sum, count)}
+pair that can be merged. The Rolling Z-score needs the same idea in a streaming form: it keeps a small summary of the
+last $N$ values (count, running mean and sum of squared deviations $M_2$) and updates it in $O(1)$ per record instead of
+rescanning the history (Section~\ref{sec:rolling}).
+
+\paragraph{Spark and fault tolerance.} The Spark lecture~\cite{lec-spark} motivates Spark by the cost of writing every
+MapReduce stage to disk, and introduces the resilient distributed dataset (RDD): an immutable, partitioned collection
+whose \emph{lineage} (the chain of transformations that built it) lets the driver recompute lost partitions. Structured
+Streaming builds on the same engine. For a stream, lineage alone is not enough, because the input is never complete and
+state accumulates, so Spark adds a \emph{checkpoint}: an offset log, a commit log and a versioned state store on
+durable storage~\cite{sparkguide}. Our recovery experiment (Section~\ref{sec:res-recovery}) exercises exactly this
+mechanism.
+
+\subsection{Data streaming architecture}
+The data streaming lecture~\cite{lec-stream} describes a streaming system as four tiers. Our pipeline fills each one:
+\begin{itemize}
+  \item \textbf{Collection tier}: the Python replay producer reads NAB CSV files and sends one message per measurement,
+        following the \emph{one-way} (fire-and-forget) pattern used by servers that report metrics.
+  \item \textbf{Message queuing tier}: Apache Kafka, ``publish--subscribe messaging rethought as a distributed commit
+        log''. A \emph{topic} is split into \emph{partitions}; each message has an \emph{offset}; a \emph{broker} stores
+        them; ZooKeeper keeps track of brokers and topics. The queue isolates the producer from the consumer, so a slow
+        consumer builds up lag instead of losing data (back-pressure).
+  \item \textbf{Analysis tier}: Spark Structured Streaming, a distributed stream processor with a driver (application),
+        a manager that schedules tasks, and workers that run them.
+  \item \textbf{Data access and storage tier}: Parquet files with Spark's commit metadata, read by the evaluation
+        tools and the web demo.
+\end{itemize}
+
+\paragraph{Delivery semantics.} The lecture distinguishes \emph{at most once} (a message may be lost), \emph{at least
+once} (it may be processed twice) and \emph{exactly once}. It notes that Kafka alone does not give exactly-once delivery
+to an arbitrary consumer; coordination between source and sink is needed. In our pipeline Kafka offsets are replayable,
+Spark records which offsets each batch read before processing it, and the file sink commits a batch's files atomically
+in its metadata log. Replaying an uncommitted batch therefore rewrites the same output, giving exactly-once
+\emph{results} even though delivery is at-least-once (Section~\ref{sec:fault}).
+
+\subsection{Stream processing concepts}
+\paragraph{One pass and bounded memory.} A stream cannot be stored and rescanned, so algorithms must process each
+element once with bounded memory~\cite{lec-stream,mmds}. The Rolling Z-score respects this: per metric it keeps only
+the last $N = 100$ values, so state is $O(N)$ per metric and independent of stream length. The lecture's other stream
+algorithms (sampling, Bloom filters, Count-Min sketch, Flajolet--Martin) are not needed because the number of metrics
+is small; they would matter if the system had to track millions of distinct keys.
+
+\paragraph{Stream time and event time.} The lecture defines \emph{event time} as when a measurement happened and
+\emph{stream time} as when it enters the system, with time skew between them. NAB timestamps are event times from
+2013--2014, while \code{sent\_at} records stream time. The detector orders records by event time; latency is measured
+only with stream time, because old event times say nothing about transport delay.
+
+\paragraph{Windows.} The lecture presents \emph{sliding} windows (length plus slide interval) and \emph{tumbling}
+windows (non-overlapping), each triggered by time or by count. The Rolling Z-score uses a \emph{count-based sliding
+window} of the previous 100 values that slides by one record. This differs from Spark's built-in time windows
+(\code{window()} on an event-time column), so the project implements it as custom state.
+
+\paragraph{Watermarks and late data.} Because records can arrive out of order, a stream processor needs a rule for when
+it has seen ``enough'' of the past. Spark's \emph{watermark} is the maximum event time seen minus an allowed lateness;
+older records are treated as too late, and state for them can be released~\cite{sparkguide,dataflow}. The buffered mode
+of our detector uses a watermark to release events in order (Section~\ref{sec:time}).
+
+\subsection{Spark Structured Streaming}
+Structured Streaming treats a stream as an \emph{unbounded table} to which new rows are appended~\cite{armbrust,
+sparkguide}. A query on it is written with the ordinary DataFrame API, and Spark runs it incrementally in
+\emph{micro-batches}: at each \emph{trigger} (every 1\,s in our pipeline) it reads new offsets, processes them, updates
+state and commits output. The \emph{output mode} says which rows reach the sink; we use \emph{append}, since each scored
+record is final once written. Arbitrary per-key state is available through \code{applyInPandasWithState}, which calls a
+Python function for each key with that key's new rows and a \code{GroupState} object, and supports processing-time and
+event-time timeouts~\cite{sparkapi}.
+
+\subsection{Anomaly detection and evaluation}
+A \emph{Z-score} measures how many standard deviations a value lies from a baseline mean; values with $|z| \ge 3$ are
+classic outliers for roughly normal data. The project compares a fixed baseline with an adaptive one. Detection quality
+is measured on the Numenta Anomaly Benchmark (NAB)~\cite{lavin, nabrepo}, whose labels are \emph{windows} around each
+incident and whose score rewards early detection inside a window and penalises false positives.
+
+The visualisation lecture~\cite{lec-vis} guided the result charts: one message per chart, a shared colour per detector
+(orange for Static, blue for Rolling), and direct labels instead of legends where possible.

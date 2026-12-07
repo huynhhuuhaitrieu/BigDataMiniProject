@@ -1,7 +1,6 @@
 """Contract tests cover failure modes beyond checking individual formulas."""
 import json
 import math
-from pathlib import Path
 import random
 from statistics import mean, pstdev
 import unittest

@@ -1,0 +1,71 @@
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Each result traces to a design decision}
+\begin{table}[H]
+\centering
+\caption{Problems from the brief, the decision that addresses each one, and the evidence.}
+\label{tab:discussion}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{3cm}YY}
+\toprule
+Problem & Design decision & Evidence \\
+\midrule
+Dynamic data patterns & Adaptive rolling baseline instead of a fixed one & False alerts 14.6 vs 91.5 per 1,000 points \\
+Detection reliability & Tune $\theta$ and $N$ on one half, test once on the other & Held-out false alerts 18.8 $\rightarrow$ 8.4 per 1,000; recall 0.94 $\rightarrow$ 0.82 \\
+Processing latency & 1\,s trigger with batches that finish inside it & p50 0.99--1.11\,s, zero Kafka lag \\
+Streaming scalability & Bounded per-metric state; parallel scoring by key & $\sim$13,000 records/s at 4 cores; state $\sim$70\,KB \\
+Correctness under streaming & One engine for Spark and reference; checkpointed state & 0 differences on 67,740, 36,288 and 12,096 records \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Why scaling stops at 4 cores}
+The speed-up from 1 to 4 cores is 1.51$\times$, and 8 cores add nothing. Amdahl's law explains this: if a fraction
+$p$ of the work runs in parallel on $c$ cores, the speed-up is $1 / ((1-p) + p/c)$. A speed-up of 1.51 at $c = 4$ gives
+$p \approx 0.45$, so more than half of each batch is serial. Several costs are paid once per batch or once per row
+regardless of cores:
+\begin{itemize}
+  \item planning the batch, writing the offset log, the state snapshot and the commit log on the driver;
+  \item moving each row from the JVM to a Python worker through Arrow and back, and building pandas frames;
+  \item restoring and serialising each metric's JSON state once per batch.
+\end{itemize}
+The code review (Section~\ref{sec:review}) supports this: the Z-score engine alone scores about 117,000 records/s on
+one thread, nine times what Spark achieves with 4 cores, so the detector arithmetic is not the limit. Local mode also
+shares one machine's memory bandwidth and disk among all threads.
+
+Kafka partitions barely matter for the same reason: reading from Kafka is not the bottleneck. More partitions also
+cannot help a single busy metric, because one metric's updates must stay sequential to keep its order. Parallelism
+comes from having many metrics, which is the normal case in a fleet.
+
+\subsection{The latency--throughput trade-off}
+Micro-batching trades latency for throughput. A longer trigger collects more rows per batch, which spreads the
+per-batch cost over more records and raises throughput, but every record then waits longer. The live results sit on
+the low-latency side: at 10,000 records/s, batches of about 10,000 rows finish in under 0.8\,s, so a 1\,s trigger is
+stable. The pending \code{settings} experiment measures the other side of this curve with 2\,s and 5\,s triggers.
+
+\subsection{Limitations}
+\begin{itemize}
+  \item \textbf{NAB score.} The tuned Rolling detector is only about level with ``never alert'' on held-out data. A
+        Z-score treats every point independently and assumes a roughly normal distribution, while disk and network
+        series are bursty and on--off.
+  \item \textbf{Point alerts.} Alerts are not grouped into events, so one long anomaly is charged many times by NAB and
+        floods an operator. A cool-down or event grouping is the clearest next step.
+  \item \textbf{Adaptation lag.} After a spike, the rolling band stays wide for $N$ records and can hide a second
+        anomaly; a slow drift can be absorbed into the baseline without an alert.
+  \item \textbf{Single machine.} Speed results come from Spark local mode on one laptop, so they reflect that machine's
+        cores, memory bandwidth and disk.
+  \item \textbf{Replicated load.} Load tests replay copies of 17 series. They measure speed, not accuracy on new data.
+\end{itemize}
+
+\subsection{Lessons learned}
+\begin{itemize}
+  \item \textbf{Correctness first, then speed.} The parity check against a sequential reference caught ordering and
+        state bugs early and made every later speed result trustworthy.
+  \item \textbf{State design is the core of stateful streaming.} Deciding what goes into state, how it is versioned and
+        what happens on restart mattered more than the detector formula.
+  \item \textbf{Measure the right latency.} NAB timestamps are years old; only a stream-time field (\code{sent\_at})
+        gives a meaningful transport latency.
+  \item \textbf{Tune fairly.} Choosing parameters on the data used for evaluation would have overstated quality; the
+        held-out split shows the real gain.
+\end{itemize}

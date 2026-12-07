@@ -1,0 +1,134 @@
+\section{Detection methods and streaming design}
+\label{sec:methods}
+
+\subsection{Z-score decision rule}
+Both detectors use the same rule and differ only in the baseline $(\mu, \sigma)$:
+\begin{equation}
+  z_t = \frac{x_t - \mu}{\sigma}, \qquad \text{alert}_t \iff |z_t| \ge \theta, \qquad \theta = 3 .
+  \label{eq:z}
+\end{equation}
+A flat baseline makes $\sigma$ zero and Eq.~\eqref{eq:z} undefined. When $\sigma < \varepsilon = 10^{-9}$, the
+detector instead raises an alert only if $|x_t - \mu| > \tau$, with an absolute tolerance $\tau = 0.01$, and records the
+reason \code{constant\_baseline} with an empty Z-score. This catches a jump from a flat signal, such as disk writes
+going from 0 to $10^8$, without dividing by zero.
+
+\subsection{Static Z-score}
+For each metric, $\mu$ and $\sigma$ are the mean and population standard deviation of the calibration prefix, the
+first 15\% of the series. They never change afterwards. Calibration records are marked \code{calibration} and are
+excluded from quality metrics. A metric without calibration yields an explicit \code{missing\_calibration} status
+instead of a silent default.
+
+\subsection{Rolling Z-score}
+\label{sec:rolling}
+For each metric, $\mu_t$ and $\sigma_t$ are computed over the previous $N = 100$ accepted values
+$x_{t-N}, \dots, x_{t-1}$. The current value is scored \emph{before} it joins the history, so it never pulls its own
+baseline towards itself. With fewer than 20 prior values, the record is marked \code{warmup} and gets no rolling
+decision.
+
+Recomputing the mean and variance over 100 values for every record costs $O(N)$. The engine instead keeps the count
+$n$, the running mean $\mu$ and the sum of squared deviations $M_2$, and updates them in $O(1)$ with Welford's method.
+Adding a value $x$:
+\begin{equation}
+  \delta = x - \mu, \qquad \mu' = \mu + \frac{\delta}{n+1}, \qquad M_2' = M_2 + \delta\,(x - \mu') .
+\end{equation}
+When the window is full, the oldest value $o$ is removed first:
+\begin{equation}
+  \mu'' = \mu + \frac{\mu - o}{n-1}, \qquad M_2'' = M_2 - (o - \mu)(o - \mu'') ,
+\end{equation}
+and the population standard deviation is $\sigma = \sqrt{M_2 / n}$. Removal accumulates rounding error, so every 256
+updates (or whenever $M_2$ turns negative) the engine recomputes $\mu$ and $M_2$ exactly from the stored values with
+compensated summation (\code{math.fsum}). A unit test checks the running values against a direct calculation over
+2,000 updates. This is the streaming form of the course's ``computing the mean'' pattern: keep a mergeable summary
+instead of the raw data.
+
+\subsection{Per-metric state}
+State is stored per metric key in Spark's state store as one JSON string, and contains:
+\begin{itemize}
+  \item an identity hash of the detector configuration and calibration, so mismatched state is refused;
+  \item the run and metric identity, to catch two runs sharing one checkpoint;
+  \item the history (at most $N$ values; $\mu$ and $M_2$ are rebuilt from it on load);
+  \item the last accepted ordering key and sequence number;
+  \item buffered events waiting for the watermark (buffered mode only, capped at 10,000).
+\end{itemize}
+The whole state is a few hundred numbers per metric; for 30 metrics Spark reported about 70\,KB.
+
+\subsection{Event time, ordering and late data}
+\label{sec:time}
+Records are ordered by the key $k = (\text{event time in ms}, \text{sequence})$. A record is \emph{accepted} only if its
+key is larger than the last accepted key of its metric. Two modes trade latency for tolerance of disorder:
+\begin{description}
+  \item[Ordered (default).] Within one call, the engine sorts the metric's new rows by key and scores them. A row
+        older than the last accepted key is rejected as \code{out\_of\_order}. There is no waiting, so latency is
+        lowest. This mode fits the producer, which sends each metric in order to a single Kafka partition.
+  \item[Buffered.] The query sets a watermark of \emph{max event time $-$ lateness} (600\,s by default). New rows go
+        into a pending buffer in state, and are scored in key order only once the watermark passes them; an
+        event-time timeout wakes the metric even when no new rows arrive. A row already behind the watermark is
+        rejected as \code{beyond\_watermark}. This tolerates bounded disorder at the cost of waiting for the lateness.
+\end{description}
+The watermark decides \emph{order and lateness} only. The rolling baseline is still the previous $N$ records, not a
+time window.
+
+\begin{table}[H]
+\centering
+\caption{Rejection reasons. A rejected record is written with its reason and never changes the history.}
+\label{tab:reject}
+\small
+\begin{tabularx}{\textwidth}{lY}
+\toprule
+Reason & Cause \\
+\midrule
+\code{invalid\_event: ...} & Missing id, negative or non-integer sequence, bad timestamp, non-finite value \\
+\code{unknown\_metric} & Metric not in the calibration artifact \\
+\code{invalid\_metric\_alias} & A \code{metric\_id} that claims another metric's calibration without the replica naming rule \\
+\code{duplicate\_or\_stale\_sequence} & Sequence already seen or not larger than the last accepted one \\
+\code{out\_of\_order} & Ordering key not larger than the last accepted key \\
+\code{beyond\_watermark} & Buffered mode: event time already behind the watermark \\
+\code{pending\_overflow} & Buffered mode: pending buffer full \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{The update function}
+Listing~\ref{lst:update} shows the logic Spark calls for each metric in each micro-batch, simplified from
+\code{anomaly\_detection/stateful.py} and \code{engine.py}.
+
+\begin{lstlisting}[language=Python, caption={Per-metric update function (simplified).}, label={lst:update}, captionpos=b]
+def update(metric_id, frames, state):
+    engine = MetricEngine(config, baselines,
+                          json.loads(state.get[0]) if state.exists else None)
+    watermark = state.getCurrentWatermarkMs() if buffered else -1
+    rows = engine.process(parse(frames), watermark)  # validate, order, score, then add to history
+    state.update((engine.dumps(),))                   # new state version, saved at commit
+    if buffered and engine.state['pending']:
+        state.setTimeoutTimestamp(earliest_pending_time)
+    yield pandas.DataFrame(rows)                      # scored, rejected and control rows
+\end{lstlisting}
+
+\subsection{Fault tolerance and exactly-once results}
+\label{sec:fault}
+Three pieces work together:
+\begin{enumerate}
+  \item \textbf{Replayable source.} Kafka keeps messages by offset, so any range can be read again.
+  \item \textbf{Write-ahead offset log.} Before processing a batch, the driver records its offset range in
+        \code{checkpoint/offsets}. After a crash, the restarted query re-runs the last unfinished batch with the
+        \emph{same} offsets.
+  \item \textbf{Versioned state and idempotent sink.} State is saved as a new version per batch, so a re-run starts from
+        the state as it was before that batch. The file sink records each batch's files in \code{\_spark\_metadata}
+        and ignores a batch that is already committed.
+\end{enumerate}
+A re-run batch therefore reads the same input, starts from the same state and produces the same output, which is
+committed once. This is the coordination between source and sink that the streaming lecture says exactly-once
+requires. Section~\ref{sec:res-recovery} tests it with \code{kill -9}.
+
+\subsection{Mapping scores to the NAB scorer}
+\label{sec:nab-method}
+The official NAB scorer expects an anomaly score in $[0, 1]$ per point and applies a threshold. The detector's Z-score
+is mapped to
+\begin{equation}
+  s_t = \frac{|z_t|}{|z_t| + \theta},
+\end{equation}
+so $s_t \ge 0.5$ exactly when $|z_t| \ge \theta$, and the scorer's 0.5 threshold reproduces the detector's decisions.
+A \code{constant\_baseline} decision maps to 0 or 1, and calibration and warm-up points map to 0. The scorer is the
+unmodified upstream code at revision \code{ea702d7}, standard profile: each window rewards its earliest detection with a
+scaled sigmoid (true positive weight 1.0), each alert point outside every window costs up to 0.11 (less if it falls just after a window), and each missed window
+costs 1.0. Scores are normalised so that a detector that never alerts gets 0 and a perfect one gets 100.

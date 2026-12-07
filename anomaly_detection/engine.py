@@ -5,6 +5,11 @@ from .events import epoch_ms, validate_event
 from .statistics import RollingHistory, score_event
 
 
+def ordering_key(event):
+    """Events are ordered by (event time in ms, per-metric sequence)."""
+    return [epoch_ms(event['event_time']), event['sequence']]
+
+
 class MetricEngine:
     def __init__(self, config, baselines, state=None):
         self.config = config
@@ -47,7 +52,7 @@ class MetricEngine:
             if event.get('is_control', False):
                 output.append(dict(event, record_status='control'))
                 continue
-            key = [epoch_ms(event['event_time']), event['sequence']]
+            key = ordering_key(event)
             if event['sequence'] <= self.state['last_sequence'] or event['sequence'] in sequences:
                 output.append(self.reject(event, 'duplicate_or_stale_sequence'))
             elif self.state['last_key'] is not None and key <= self.state['last_key']:
@@ -60,14 +65,15 @@ class MetricEngine:
             else:
                 pending.append(dict(event))
                 sequences.add(event['sequence'])
-        pending.sort(key=lambda e: (epoch_ms(e['event_time']), e['sequence']))
+        # Parse each timestamp once: the ordering key drives both the sort and the checks below.
+        ordered = sorted(((ordering_key(e), e) for e in pending), key=lambda item: item[0])
         retained = []
-        for event in pending:
-            key = [epoch_ms(event['event_time']), event['sequence']]
+        for key, event in ordered:
             if self.config.mode == 'buffered' and key[0] > watermark_ms:
                 retained.append(event)
                 continue
-            if event['sequence'] <= self.state['last_sequence'] or (self.state['last_key'] and key <= self.state['last_key']):
+            if event['sequence'] <= self.state['last_sequence'] or (
+                    self.state['last_key'] is not None and key <= self.state['last_key']):
                 output.append(self.reject(event, 'out_of_order'))
                 continue
             baseline = self.baselines[event.get('source_metric_id', event['metric_id'])]
