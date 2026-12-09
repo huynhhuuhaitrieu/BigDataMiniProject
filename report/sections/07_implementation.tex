@@ -108,7 +108,7 @@ alerts per 1,000), and the 7 unit tests pass.
         editor scratch file were deleted, and \code{\_\_pycache\_\_/} was added to \code{.gitignore}.
 \end{itemize}
 
-The review also measured where time goes. Run alone on one CPU thread of a separate Windows laptop, with state
+The review also measured where time goes. Run alone on one CPU thread of a separate Windows PC, with state
 serialised to JSON and restored every 400 records as Spark does, the engine scores about 117,000 records/s. That is
 roughly nine times the 13,000 records/s that Spark reaches with 4 cores (Section~\ref{sec:res-throughput}). The Z-score
 arithmetic is therefore not the bottleneck; the cost lies in moving rows between the JVM and Python, building pandas
